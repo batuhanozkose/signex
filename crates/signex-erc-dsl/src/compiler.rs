@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use signex_erc::engine::EvalFn;
 use signex_erc::{
     AnalysisScope, Applicability, Diagnostic, ErcContext, LocationSpace, NetFinding,
@@ -12,6 +12,40 @@ use signex_types::schematic::{PinDirection, Point, SelectedItem, SelectedKind};
 
 use crate::ast::*;
 use crate::error::DslError;
+
+/// Maximum byte length of a regex pattern in a DSL rule.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+
+/// Maximum compiled regex NFA size in bytes (256 KiB).
+pub const MAX_REGEX_SIZE: usize = 256 * 1024;
+
+/// Maximum compiled regex DFA cache size in bytes (256 KiB).
+pub const MAX_REGEX_DFA_SIZE: usize = 256 * 1024;
+
+/// Maximum regex AST nesting depth.
+pub const MAX_REGEX_NEST_LIMIT: u32 = 64;
+
+fn compile_regex(rule_id: &str, pattern: &str) -> Result<Regex, DslError> {
+    if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        return Err(DslError::InvalidRegex {
+            rule: rule_id.to_string(),
+            pattern: pattern.to_string(),
+            source: regex::Error::Syntax(format!(
+                "pattern exceeds maximum length of {MAX_REGEX_PATTERN_BYTES} bytes"
+            )),
+        });
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_SIZE)
+        .dfa_size_limit(MAX_REGEX_DFA_SIZE)
+        .nest_limit(MAX_REGEX_NEST_LIMIT)
+        .build()
+        .map_err(|source| DslError::InvalidRegex {
+            rule: rule_id.to_string(),
+            pattern: pattern.to_string(),
+            source,
+        })
+}
 
 /// A compiled helper call. For regex-capable helpers, regexes are compiled once.
 #[derive(Debug, Clone)]
@@ -47,6 +81,46 @@ pub enum CompiledExpr {
         pattern: String,
         regex: Regex,
     },
+}
+
+impl Drop for CompiledExpr {
+    fn drop(&mut self) {
+        fn is_branch(e: &CompiledExpr) -> bool {
+            matches!(
+                e,
+                CompiledExpr::And(_, _) | CompiledExpr::Or(_, _) | CompiledExpr::Not(_)
+            )
+        }
+        let dummy = || {
+            CompiledExpr::HelperCall(CompiledHelper {
+                name: String::new(),
+                regex_arg: None,
+                pin_kind_arg: None,
+                class_arg: None,
+            })
+        };
+        let mut stack: Vec<CompiledExpr> = Vec::new();
+        let take_children = |node: &mut CompiledExpr, stack: &mut Vec<CompiledExpr>| match node {
+            CompiledExpr::And(a, b) | CompiledExpr::Or(a, b) => {
+                if is_branch(a) {
+                    stack.push(std::mem::replace(&mut **a, dummy()));
+                }
+                if is_branch(b) {
+                    stack.push(std::mem::replace(&mut **b, dummy()));
+                }
+            }
+            CompiledExpr::Not(e) => {
+                if is_branch(e) {
+                    stack.push(std::mem::replace(&mut **e, dummy()));
+                }
+            }
+            _ => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
 }
 
 /// A fully compiled DSL rule.
@@ -96,6 +170,12 @@ pub fn to_eval_fns(rules: &[CompiledRule]) -> Vec<EvalFn> {
 }
 
 fn compile_rule(rule: &RuleAst) -> Result<CompiledRule, DslError> {
+    if rule.when.depth_exceeds(crate::parser::MAX_EXPR_DEPTH) {
+        return Err(DslError::ExpressionTooDeep {
+            rule: rule.id.clone(),
+            max_depth: crate::parser::MAX_EXPR_DEPTH,
+        });
+    }
     let expr = compile_expr(&rule.id, &rule.when)?;
     let definition = RuleDefinition {
         id: RuleId::user(&rule.id),
@@ -151,13 +231,7 @@ fn compile_expr(rule_id: &str, expr: &ExprAst) -> Result<CompiledExpr, DslError>
                     .first()
                     .map(LiteralAst::as_str_value)
                     .unwrap_or_default();
-                Some(
-                    Regex::new(pattern).map_err(|source| DslError::InvalidRegex {
-                        rule: rule_id.to_string(),
-                        pattern: pattern.to_string(),
-                        source,
-                    })?,
-                )
+                Some(compile_regex(rule_id, pattern)?)
             } else {
                 None
             };
@@ -189,11 +263,7 @@ fn compile_expr(rule_id: &str, expr: &ExprAst) -> Result<CompiledExpr, DslError>
             normalized: normalize(value.as_str_value()),
         }),
         ExprAst::FieldMatches { field, pattern } => {
-            let regex = Regex::new(pattern).map_err(|source| DslError::InvalidRegex {
-                rule: rule_id.to_string(),
-                pattern: pattern.clone(),
-                source,
-            })?;
+            let regex = compile_regex(rule_id, pattern)?;
             Ok(CompiledExpr::FieldMatches {
                 field: field.clone(),
                 pattern: pattern.clone(),
