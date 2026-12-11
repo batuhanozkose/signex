@@ -85,6 +85,13 @@ pub fn validate(rules: &[RuleAst]) -> Vec<DslError> {
             });
         }
         errors.extend(unsupported_features(rule));
+        if rule.when.depth_exceeds(crate::parser::MAX_EXPR_DEPTH) {
+            errors.push(DslError::ExpressionTooDeep {
+                rule: rule.id.clone(),
+                max_depth: crate::parser::MAX_EXPR_DEPTH,
+            });
+            continue;
+        }
         validate_expr(&rule.id, rule.target, &rule.when, &mut errors);
     }
     errors
@@ -126,12 +133,23 @@ fn uses_sheet_tagged(expr: &ExprAst) -> bool {
         matches!(field, FieldExprAst::MethodCall { object, method, .. }
             if object == "sheet" && method == "tagged")
     };
-    match expr {
-        ExprAst::And(a, b) | ExprAst::Or(a, b) => uses_sheet_tagged(a) || uses_sheet_tagged(b),
-        ExprAst::Not(e) => uses_sheet_tagged(e),
-        ExprAst::HelperCall { .. } => false,
-        ExprAst::FieldCmp { field, .. } | ExprAst::FieldMatches { field, .. } => is_tagged(field),
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            ExprAst::And(a, b) | ExprAst::Or(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            ExprAst::Not(e) => stack.push(e),
+            ExprAst::HelperCall { .. } => {}
+            ExprAst::FieldCmp { field, .. } | ExprAst::FieldMatches { field, .. } => {
+                if is_tagged(field) {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 // ---------------------------------------------------------------------------

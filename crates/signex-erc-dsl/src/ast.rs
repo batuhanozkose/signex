@@ -101,6 +101,54 @@ pub enum ExprAst {
     },
 }
 
+impl ExprAst {
+    /// Returns `true` if the expression tree depth exceeds `max_depth`.
+    /// Iterative so hand-constructed deep trees cannot overflow the stack.
+    pub(crate) fn depth_exceeds(&self, max_depth: usize) -> bool {
+        let mut stack = vec![(self, 1usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_depth {
+                return true;
+            }
+            match node {
+                ExprAst::And(a, b) | ExprAst::Or(a, b) => {
+                    stack.push((a, depth + 1));
+                    stack.push((b, depth + 1));
+                }
+                ExprAst::Not(e) => stack.push((e, depth + 1)),
+                ExprAst::HelperCall { .. }
+                | ExprAst::FieldCmp { .. }
+                | ExprAst::FieldMatches { .. } => {}
+            }
+        }
+        false
+    }
+}
+
+impl Drop for ExprAst {
+    fn drop(&mut self) {
+        let mut stack: Vec<ExprAst> = Vec::new();
+        let dummy = || ExprAst::HelperCall {
+            name: String::new(),
+            args: Vec::new(),
+        };
+        let mut current = std::mem::replace(self, dummy());
+        loop {
+            match current {
+                ExprAst::And(a, b) | ExprAst::Or(a, b) => {
+                    stack.push(*b);
+                    current = *a;
+                }
+                ExprAst::Not(e) => current = *e,
+                _ => match stack.pop() {
+                    Some(next) => current = next,
+                    None => break,
+                },
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Field expression (LHS of a comparison)
 // ---------------------------------------------------------------------------

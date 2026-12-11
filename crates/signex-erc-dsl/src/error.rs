@@ -77,6 +77,9 @@ pub enum DslError {
     Unsupported { rule: String, feature: String },
 
     // ── Compiler errors ────────────────────────────────────────────────────
+    #[error("rule '{rule}': expression nesting exceeds maximum depth of {max_depth}")]
+    ExpressionTooDeep { rule: String, max_depth: usize },
+
     #[error("rule '{rule}': invalid regex pattern '{pattern}': {source}")]
     InvalidRegex {
         rule: String,
