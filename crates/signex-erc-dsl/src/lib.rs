@@ -376,4 +376,86 @@ then warning \"hit\"
             );
         }
     }
+
+    #[test]
+    fn security_rejects_oversized_source() {
+        let big = " ".repeat(parser::MAX_SOURCE_BYTES + 1);
+        let errs = parse(&big).expect_err("oversized source must be rejected");
+        assert!(errs.iter().any(|e| e.to_string().contains("maximum size")));
+    }
+
+    #[test]
+    fn security_rejects_deeply_nested_parentheses_without_stack_overflow() {
+        let depth = 20_000;
+        let src = format!(
+            "rule deep on net when {}has_driver(){} then error \"x\"",
+            "(".repeat(depth),
+            ")".repeat(depth),
+        );
+        let errs = parse(&src).expect_err("deep parens must be rejected");
+        assert!(errs.iter().any(|e| e.to_string().contains("maximum depth")));
+    }
+
+    #[test]
+    fn security_rejects_deep_not_chain_without_stack_overflow() {
+        let depth = parser::MAX_EXPR_DEPTH + 10;
+        let src = format!(
+            "rule deep_not on net when {}has_driver() then error \"x\"",
+            "not ".repeat(depth),
+        );
+        let errs = parse(&src).expect_err("deep not chain must be rejected");
+        assert!(errs.iter().any(|e| e.to_string().contains("maximum depth")));
+    }
+
+    #[test]
+    fn security_rejects_hand_built_deep_ast_and_drops_safely() {
+        let mut expr = ExprAst::HelperCall {
+            name: "has_driver".into(),
+            args: vec![],
+        };
+        for _ in 0..20_000 {
+            expr = ExprAst::Not(Box::new(expr));
+        }
+        let rule = RuleAst {
+            id: "hand_deep".into(),
+            span: error::Span::new(0, 1),
+            applicability: ApplicabilityAst::All,
+            target: TargetKind::Net,
+            scope: ScopeKind::Sheet,
+            when: expr,
+            severity: SeverityKind::Error,
+            message: "x".into(),
+        };
+        let val_errs = validate(std::slice::from_ref(&rule));
+        assert!(
+            val_errs
+                .iter()
+                .any(|e| matches!(e, DslError::ExpressionTooDeep { .. }))
+        );
+        let comp_errs = compile(std::slice::from_ref(&rule))
+            .err()
+            .expect("deep AST must not compile");
+        assert!(
+            comp_errs
+                .iter()
+                .any(|e| matches!(e, DslError::ExpressionTooDeep { .. }))
+        );
+        drop(rule);
+    }
+
+    #[test]
+    fn security_rejects_oversized_and_expensive_regex() {
+        let long_pat = "a".repeat(compiler::MAX_REGEX_PATTERN_BYTES + 1);
+        let src_long = format!(r#"rule r on net when net.name matches "{long_pat}" then error "x""#);
+        let errs = parse_validate_compile(&src_long)
+            .err()
+            .expect("overlong regex must be rejected");
+        assert!(errs.iter().any(|e| matches!(e, DslError::InvalidRegex { .. })));
+
+        let bomb_src = r#"rule r on net when net.name matches "(a{100}){100}" then error "x""#;
+        let errs = parse_validate_compile(bomb_src)
+            .err()
+            .expect("compiled-too-big regex must be rejected");
+        assert!(errs.iter().any(|e| matches!(e, DslError::InvalidRegex { .. })));
+    }
 }

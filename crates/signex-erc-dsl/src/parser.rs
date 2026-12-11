@@ -52,12 +52,73 @@ type Err<'src> = extra::Err<Simple<'src, char>>;
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// Maximum accepted DSL source size in bytes (1 MiB).
+pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// Maximum expression nesting depth (parentheses and boolean operator chains).
+pub const MAX_EXPR_DEPTH: usize = 128;
+
+/// Reject oversized sources or deeply nested parentheses before invoking the
+/// recursive parser, preventing stack overflow on untrusted input.
+fn check_source_limits(src: &str) -> Result<(), (usize, usize, String)> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return Err((
+            0,
+            src.len(),
+            format!(
+                "DSL source exceeds maximum size of {MAX_SOURCE_BYTES} bytes (got {} bytes)",
+                src.len()
+            ),
+        ));
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    for (idx, ch) in src.char_indices() {
+        if ch == '"' {
+            in_string = !in_string;
+            continue;
+        }
+        if in_string {
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+            if depth > MAX_EXPR_DEPTH {
+                return Err((
+                    idx,
+                    idx + 1,
+                    format!("expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"),
+                ));
+            }
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    Ok(())
+}
+
 /// Parse DSL source text into a list of rule declarations.
 /// Returns the list of parse errors (byte start, byte end, message) on failure.
 pub fn parse(src: &str) -> Result<Vec<RuleAst>, Vec<(usize, usize, String)>> {
+    if let Err(err) = check_source_limits(src) {
+        return Err(vec![err]);
+    }
     let (rules, errs) = program_parser().parse(src).into_output_errors();
     if errs.is_empty() {
-        Ok(rules.unwrap_or_default())
+        let rules = rules.unwrap_or_default();
+        for rule in &rules {
+            if rule.when.depth_exceeds(MAX_EXPR_DEPTH) {
+                return Err(vec![(
+                    rule.span.start,
+                    rule.span.end,
+                    format!(
+                        "rule '{}': expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}",
+                        rule.id
+                    ),
+                )]);
+            }
+        }
+        Ok(rules)
     } else {
         let msgs = errs
             .into_iter()
