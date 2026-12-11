@@ -101,6 +101,63 @@ pub enum ExprAst {
     },
 }
 
+impl ExprAst {
+    /// Returns `true` if the expression tree depth exceeds `max_depth`.
+    /// Iterative so hand-constructed deep trees cannot overflow the stack.
+    pub(crate) fn depth_exceeds(&self, max_depth: usize) -> bool {
+        let mut stack = vec![(self, 1usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_depth {
+                return true;
+            }
+            match node {
+                ExprAst::And(a, b) | ExprAst::Or(a, b) => {
+                    stack.push((a, depth + 1));
+                    stack.push((b, depth + 1));
+                }
+                ExprAst::Not(e) => stack.push((e, depth + 1)),
+                ExprAst::HelperCall { .. }
+                | ExprAst::FieldCmp { .. }
+                | ExprAst::FieldMatches { .. } => {}
+            }
+        }
+        false
+    }
+}
+
+impl Drop for ExprAst {
+    fn drop(&mut self) {
+        fn is_branch(e: &ExprAst) -> bool {
+            matches!(e, ExprAst::And(_, _) | ExprAst::Or(_, _) | ExprAst::Not(_))
+        }
+        let dummy = || ExprAst::HelperCall {
+            name: String::new(),
+            args: Vec::new(),
+        };
+        let mut stack: Vec<ExprAst> = Vec::new();
+        let take_children = |node: &mut ExprAst, stack: &mut Vec<ExprAst>| match node {
+            ExprAst::And(a, b) | ExprAst::Or(a, b) => {
+                if is_branch(a) {
+                    stack.push(std::mem::replace(&mut **a, dummy()));
+                }
+                if is_branch(b) {
+                    stack.push(std::mem::replace(&mut **b, dummy()));
+                }
+            }
+            ExprAst::Not(e) => {
+                if is_branch(e) {
+                    stack.push(std::mem::replace(&mut **e, dummy()));
+                }
+            }
+            _ => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Field expression (LHS of a comparison)
 // ---------------------------------------------------------------------------
